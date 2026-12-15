@@ -40,13 +40,17 @@
             .url = "https://github.com/CogitatorTech/chilli/archive/v0.4.0.tar.gz",
             .hash = "chilli-0.4.0-c19PrpzYAQAByfO0ayR5w2mpw8ncare-Lk6Uu0E8tjwf",
         },
+        .zig_fast_obj = .{
+            .url = "https://codeberg.org/Fifrok/zig-fast-obj/archive/v0.1.0.tar.gz",
+            .hash = "zig_fast_obj-0.1.0-PF1aBWw9AgAtaSCOiNtRiVGVmUe6Xr1cKvithA1G6LeP",
+        },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
-        // For example...
-        //"LICENSE",
-        //"README.md",
+        // Meshes and scene files the tests and the shipped scenes load.
+        "scenes",
+        "LICENSE",
     },
 }

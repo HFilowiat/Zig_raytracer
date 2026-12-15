@@ -7,6 +7,12 @@ pub fn build(b: *std.Build) void {
     const chilli_dep = b.dependency("chilli", .{});
     const chilli_module = chilli_dep.module("chilli");
 
+    const obj_dep = b.dependency("zig_fast_obj", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const obj_module = obj_dep.module("obj");
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -14,6 +20,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     exe_mod.addImport("chilli", chilli_module);
+    exe_mod.addImport("obj", obj_module);
 
     const exe = b.addExecutable(.{
         .name = "zig_raytracer",
