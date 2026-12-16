@@ -11,6 +11,15 @@ const Primitive = @import("primitive.zig").Primitive;
 const Triangle = @import("triangle.zig").Triangle;
 const Material = @import("material.zig").Material;
 
+const sah_bins: usize = 12;
+/// Caps build depth to bound traversal stack and recursion depth if SAH
+/// splits are heavily unbalanced.
+const max_tree_depth: usize = 62;
+/// Deepest interior node is `max_tree_depth - 1`. Expanding it pushes two
+/// children while one pending sibling can sit on each ancestor. Traversal
+/// needs `max_tree_depth + 1` slots.
+const traversal_stack_size: usize = max_tree_depth + 1;
+
 /// Bounding volume hierarchy over primitive slice.
 ///
 /// Tree stored in flat array. Primitives slice reordered to give every leaf
@@ -58,7 +67,11 @@ pub const Bvh = struct {
         }
     };
 
-    pub const leaf_size: usize = 5;
+    /// Target leaf size. Tighter boxes reject more primitives before
+    /// intersection tests, and node count grows to about 2n. Depth cap or zero
+    /// surface area can stop subdivision with multiple primitives in a leaf.
+    /// Traversal doesn't assume one primitive per leaf.
+    pub const leaf_size: usize = 1;
 
     pub fn build(allocator: std.mem.Allocator, primitives: []Primitive) !Bvh {
         if (primitives.len == 0) {
@@ -69,7 +82,7 @@ pub const Bvh = struct {
             .allocator = allocator,
             .primitives = primitives,
         };
-        _ = try builder.build_node(0, primitives.len);
+        _ = try builder.build_node(0, primitives.len, 0);
 
         return .{
             .nodes = try builder.nodes.toOwnedSlice(allocator),
@@ -77,8 +90,8 @@ pub const Bvh = struct {
         };
     }
 
-    /// `noinline` keeps linear path in `World.hit` unbloated by traversal code
-    /// when scene has no BVH.
+    /// `noinline` keeps traversal code out of `World.hit`, leaving linear path
+    /// small when scene has no BVH.
     ///
     /// Children are box tested when parent is expanded. Farther one pushes
     /// first, making nearer one pop next. `closest_so_far` shrinks before far
@@ -92,9 +105,7 @@ pub const Bvh = struct {
         const inv_dir = r.inv_direction();
 
         const Entry = struct { index: u32, entry: f32 };
-        // Median split bounds depth at log2(n). 64 stack slots cover any
-        // usize slice.
-        var stack: [64]Entry = undefined;
+        var stack: [traversal_stack_size]Entry = undefined;
         var stack_size: usize = 0;
 
         const root_entry = self.nodes[0].bounds().hit_distance(r, inv_dir, ray_t) orelse return false;
@@ -108,7 +119,7 @@ pub const Bvh = struct {
             stack_size -= 1;
             const item = stack[stack_size];
 
-            // Closer hit since push can make node redundant.
+            // A closer hit found after this node was pushed can make it redundant.
             if (item.entry >= closest_so_far) {
                 continue;
             }
@@ -118,6 +129,15 @@ pub const Bvh = struct {
             if (node.count() > 0) {
                 const first: usize = node.first();
                 const count: usize = node.count();
+                if (comptime Bvh.leaf_size == 1) {
+                    if (count == 1) {
+                        if (self.primitives[first].hit(r, a, inv_a, .{ .min = ray_t.min, .max = closest_so_far }, rec)) {
+                            hit_anything = true;
+                            closest_so_far = rec.t;
+                        }
+                        continue;
+                    }
+                }
                 for (self.primitives[first..][0..count]) |*prim| {
                     if (prim.hit(r, a, inv_a, .{ .min = ray_t.min, .max = closest_so_far }, rec)) {
                         hit_anything = true;
@@ -173,7 +193,7 @@ pub const Bvh = struct {
         const a = core.length_squared(r.direction);
 
         // No separate root test: popping root runs same slab test.
-        var stack: [64]u32 = undefined;
+        var stack: [traversal_stack_size]u32 = undefined;
         stack[0] = 0;
         var stack_size: usize = 1;
 
@@ -189,6 +209,14 @@ pub const Bvh = struct {
             if (node.count() > 0) {
                 const first: usize = node.first();
                 const count: usize = node.count();
+                if (comptime Bvh.leaf_size == 1) {
+                    if (count == 1) {
+                        if (self.primitives[first].hit_occluded(r, a, ray_t)) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
                 for (self.primitives[first..][0..count]) |*prim| {
                     if (prim.hit_occluded(r, a, ray_t)) {
                         return true;
@@ -211,30 +239,137 @@ pub const Bvh = struct {
         primitives: []Primitive,
         nodes: std.ArrayList(Bvh.Node) = .empty,
 
-        fn build_node(self: *Builder, start: usize, count: usize) !u32 {
+        fn build_node(self: *Builder, start: usize, count: usize, depth: usize) !u32 {
             const index: u32 = @intCast(self.nodes.items.len);
             const slot: usize = @intCast(index);
             try self.nodes.append(self.allocator, undefined);
 
-            const bounds = bounds_of(self.primitives[start..][0..count]);
-            if (count <= Bvh.leaf_size or bounds.surface_area() == 0.0) {
+            const slice = self.primitives[start..][0..count];
+            const bounds = bounds_of(slice);
+            if (count <= Bvh.leaf_size or depth >= max_tree_depth or bounds.surface_area() == 0.0) {
                 self.nodes.items[slot] = Bvh.Node.init(bounds, @intCast(start), @intCast(count));
                 return index;
             }
 
-            const axis = longest_axis(bounds);
-            std.mem.sortUnstable(Primitive, self.primitives[start..][0..count], axis, less_than_centroid);
+            const split = best_split(slice) orelse Split{
+                .axis = longest_axis(bounds),
+                .left_count = count / 2,
+            };
+            sort_by_axis(slice, split.axis);
 
-            const mid = start + count / 2;
+            const mid = start + split.left_count;
             // Appending before recursing makes left child `index + 1`.
-            _ = try self.build_node(start, mid - start);
-            const right = try self.build_node(mid, start + count - mid);
+            _ = try self.build_node(start, mid - start, depth + 1);
+            const right = try self.build_node(mid, start + count - mid, depth + 1);
 
             self.nodes.items[slot] = Bvh.Node.init(bounds, right, 0);
             return index;
         }
     };
 };
+
+const Split = struct {
+    axis: usize,
+    left_count: usize,
+};
+
+/// Bins primitive centroids along each axis and picks the split minimizing
+/// `area(left) * count(left) + area(right) * count(right)` using centroid
+/// bounds. Returns null when centroids have no spread on any axis, letting
+/// caller fall back to median.
+fn best_split(primitives: []const Primitive) ?Split {
+    var centroid_bounds = Aabb.empty();
+    for (primitives) |prim| {
+        const c = prim.centroid();
+        centroid_bounds = centroid_bounds.union_with(.{ .min = c, .max = c });
+    }
+
+    var best: ?Split = null;
+    var best_cost: f32 = std.math.inf(f32);
+
+    inline for (0..3) |axis| {
+        const lo = centroid_bounds.min[axis];
+        const extent = centroid_bounds.max[axis] - lo;
+        if (extent > 0.0) {
+            if (best_axis_split(primitives, axis, lo, extent)) |candidate| {
+                if (candidate.cost < best_cost) {
+                    best_cost = candidate.cost;
+                    best = .{ .axis = axis, .left_count = candidate.left_count };
+                }
+            }
+        }
+    }
+
+    return best;
+}
+
+const AxisSplit = struct {
+    left_count: usize,
+    cost: f32,
+};
+
+fn best_axis_split(
+    primitives: []const Primitive,
+    comptime axis: usize,
+    lo: f32,
+    extent: f32,
+) ?AxisSplit {
+    var bin_bounds: [sah_bins]Aabb = undefined;
+    var bin_counts: [sah_bins]usize = undefined;
+    for (&bin_bounds) |*b| b.* = Aabb.empty();
+    for (&bin_counts) |*c| c.* = 0;
+
+    for (primitives) |prim| {
+        const c = prim.centroid();
+        const t = std.math.clamp((c[axis] - lo) / extent, 0.0, 1.0);
+        const bin = @min(sah_bins - 1, @as(usize, @intFromFloat(t * @as(f32, @floatFromInt(sah_bins)))));
+        bin_bounds[bin] = bin_bounds[bin].union_with(Aabb.init(c, c));
+        bin_counts[bin] += 1;
+    }
+
+    var left_bounds: [sah_bins]Aabb = undefined;
+    var left_counts: [sah_bins]usize = undefined;
+    var running_bounds = Aabb.empty();
+    var running_count: usize = 0;
+    for (0..sah_bins) |i| {
+        if (bin_counts[i] > 0) {
+            running_bounds = running_bounds.union_with(bin_bounds[i]);
+            running_count += bin_counts[i];
+        }
+        left_bounds[i] = running_bounds;
+        left_counts[i] = running_count;
+    }
+
+    var right_bounds: [sah_bins]Aabb = undefined;
+    var right_counts: [sah_bins]usize = undefined;
+    running_bounds = Aabb.empty();
+    running_count = 0;
+    var i: usize = sah_bins;
+    while (i > 0) {
+        i -= 1;
+        if (bin_counts[i] > 0) {
+            running_bounds = running_bounds.union_with(bin_bounds[i]);
+            running_count += bin_counts[i];
+        }
+        right_bounds[i] = running_bounds;
+        right_counts[i] = running_count;
+    }
+
+    var best: ?AxisSplit = null;
+    var best_cost: f32 = std.math.inf(f32);
+    for (0..sah_bins - 1) |split_bin| {
+        const left_count = left_counts[split_bin];
+        const right_count = right_counts[split_bin + 1];
+        if (left_count == 0 or right_count == 0) continue;
+        const cost = left_bounds[split_bin].surface_area() * @as(f32, @floatFromInt(left_count)) +
+            right_bounds[split_bin + 1].surface_area() * @as(f32, @floatFromInt(right_count));
+        if (cost < best_cost) {
+            best_cost = cost;
+            best = .{ .left_count = left_count, .cost = cost };
+        }
+    }
+    return best;
+}
 
 fn bounds_of(primitives: []const Primitive) Aabb {
     var bounds = Aabb.empty();
@@ -253,18 +388,22 @@ fn longest_axis(bounds: Aabb) usize {
     return 2;
 }
 
-fn less_than_centroid(axis: usize, lhs: Primitive, rhs: Primitive) bool {
-    return centroid_on_axis(lhs, axis) < centroid_on_axis(rhs, axis);
+fn sort_by_axis(primitives: []Primitive, axis: usize) void {
+    switch (axis) {
+        0 => sort_axis(primitives, 0),
+        1 => sort_axis(primitives, 1),
+        2 => sort_axis(primitives, 2),
+        else => unreachable,
+    }
 }
 
-fn centroid_on_axis(prim: Primitive, axis: usize) f32 {
-    const c = prim.centroid();
-    return switch (axis) {
-        0 => c[0],
-        1 => c[1],
-        2 => c[2],
-        else => unreachable,
+fn sort_axis(primitives: []Primitive, comptime axis: usize) void {
+    const Ctx = struct {
+        fn lessThan(_: void, lhs: Primitive, rhs: Primitive) bool {
+            return lhs.centroid()[axis] < rhs.centroid()[axis];
+        }
     };
+    std.mem.sortUnstable(Primitive, primitives, {}, Ctx.lessThan);
 }
 
 /// Linear reference for differential test.

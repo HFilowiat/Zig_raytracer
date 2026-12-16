@@ -35,8 +35,10 @@ pub const Aabb = struct {
         };
     }
 
-    /// Slab test. Zero direction component produces inf/NaN. Comparison falls
-    /// back to other slab (book implementation).
+    /// Slab test. Zero direction components yield infinite inverse direction.
+    /// `0 * infinity` yields NaN when origin lies on a slab plane. `@min` and
+    /// `@max` ignore NaN in strict float mode, but optimized float mode doesn't
+    /// guarantee that fallback.
     ///
     /// `inv_dir` is inverse ray direction per component, computed once per
     /// ray by `Ray.inv_direction`.
@@ -47,8 +49,8 @@ pub const Aabb = struct {
     /// Entry distance of the slab test, or null when the box is missed.
     /// Used by BVH traversal to order near and far children.
     ///
-    /// Early exit per axis matters: most node tests in closed scene are
-    /// misses. Miss usually rejects on first or second slab.
+    /// Evaluates all slabs before testing the interval. Early exits for each
+    /// axis mispredict on node tests, and branchless min/max is cheaper.
     pub fn hit_distance(self: Aabb, r: Ray, inv_dir: Vec3, ray_t: Interval) ?f32 {
         @setFloatMode(.optimized);
         // Empty box has max < min and would otherwise pass slab test.
@@ -63,20 +65,15 @@ pub const Aabb = struct {
             const t1 = (self.max[axis] - r.origin[axis]) * inv_dir[axis];
             t_min = @max(t_min, @min(t0, t1));
             t_max = @min(t_max, @max(t0, t1));
-            if (t_max <= t_min) {
-                return null;
-            }
+        }
+        if (t_max <= t_min) {
+            return null;
         }
         return t_min;
     }
 
-    pub fn extent(self: Aabb, axis: usize) f32 {
-        return switch (axis) {
-            0 => self.max[0] - self.min[0],
-            1 => self.max[1] - self.min[1],
-            2 => self.max[2] - self.min[2],
-            else => unreachable,
-        };
+    pub fn extent(self: Aabb, comptime axis: usize) f32 {
+        return self.max[axis] - self.min[axis];
     }
 
     pub fn centroid(self: Aabb) Point3 {
