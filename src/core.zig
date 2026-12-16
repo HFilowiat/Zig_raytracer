@@ -3,9 +3,11 @@ const std = @import("std");
 
 pub const infinity: f32 = std.math.inf(f32);
 
-/// Vector with 4 lanes. `.w` is padding and must stay 0.0.
+/// Vector with 4 lanes. Geometry vectors keep `.w` at 0.0 as padding.
+/// `Bvh.Node` repurposes `.w` for index data.
 ///
-/// 4 lanes give alignment + speed. `@Vector(3, f32)` wasn't padded.
+/// `@Vector(3, f32)` has 3 addressable lanes. The fourth lane lets
+/// `Bvh.Node` pack `first` and `count`.
 pub const Vec3 = @Vector(4, f32);
 
 /// Position in space. Same representation as `Vec3`.

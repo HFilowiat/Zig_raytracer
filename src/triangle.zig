@@ -81,8 +81,8 @@ pub const Triangle = struct {
     pub fn bounding_box(self: *const Triangle) Aabb {
         const v1 = self.v0 + self.e1;
         const v2 = self.v0 + self.e2;
-        // Pads degenerate (zero thickness) triangles. Keeps slab test from
-        // dividing zero extent by zero direction component.
+        // Pads degenerate triangles with zero thickness. Zero extent with zero
+        // direction component can yield inf or NaN in slab test.
         const pad: Vec3 = .{ 1e-6, 1e-6, 1e-6, 0.0 };
         return Aabb.init(
             @min(self.v0, @min(v1, v2)) - pad,

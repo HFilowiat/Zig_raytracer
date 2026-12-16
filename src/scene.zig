@@ -22,8 +22,11 @@ pub const MaterialId = u16;
 /// Index into `Scene.meshes`. u16 allows 65536 meshes.
 pub const MeshId = u16;
 
-/// Scenes with more primitives than this get BVH. Small scenes stay linear:
-/// tree traversal is pure overhead for few objects.
+/// Scenes without mesh triangles get a BVH when object count exceeds this.
+/// Small object scenes stay linear: tree traversal is pure overhead for few
+/// objects.
+/// Scenes with mesh triangles always build a BVH because `World.hit_linear`
+/// only walks `World.objects`.
 pub const bvh_threshold: usize = 8;
 
 const four_pi: f32 = 4.0 * std.math.pi;
@@ -62,7 +65,8 @@ pub const Light = struct {
 pub const World = struct {
     objects: std.ArrayList(Primitive) = .empty,
     allocator: std.mem.Allocator,
-    /// Built by `Scene.finalize` for larger scenes. Null keeps linear path.
+    /// Built by `Scene.finalize` for scenes with mesh triangles or more than
+    /// `bvh_threshold` objects. Null keeps linear path.
     bvh: ?*const Bvh = null,
     /// True when every material is `lambertian` or `metal`. Camera uses it to
     /// skip emission check and wider material dispatch.
@@ -227,8 +231,8 @@ pub const Scene = struct {
         return self.add_mesh_owned(try builder.finish());
     }
 
-    /// Registers every mesh triangle as BVH leaf and builds tree when needed.
-    /// Safe to call more than once. Only first call does work. Call after
+    /// Registers every mesh triangle as a BVH primitive and builds tree when
+    /// needed. Safe to call more than once. Only first call does work. Call after
     /// scene construction, before rendering.
     pub fn finalize(self: *Scene) !void {
         if (self.finalized) return;

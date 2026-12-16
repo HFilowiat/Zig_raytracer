@@ -70,7 +70,7 @@ pub const ObjectSpec = union(enum) {
     },
 };
 
-/// Whole `.zon` file. Every field optional. Minimal scene is object list only.
+/// Whole `.zon` file. Every field is optional. `.{}` loads an empty scene.
 pub const SceneSpec = struct {
     camera: CameraSpec = .{},
     /// Color for escaped rays. Null keeps sky gradient.
